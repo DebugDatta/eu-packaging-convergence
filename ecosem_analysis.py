@@ -8,7 +8,6 @@ from scipy import stats
 from statsmodels.stats.diagnostic import het_breuschpagan
 from statsmodels.stats.outliers_influence import OLSInfluence, variance_inflation_factor
 from statsmodels.stats.stattools import jarque_bera
-
 FIRST, LAST, COMPARE_END = 2014, 2023, 2022
 YEARS = list(range(FIRST, LAST + 1))
 BREAK_YEARS = list(range(2016, 2023))
@@ -135,7 +134,7 @@ def beta_models(panel):
         fit = ols(g, X, groups)
         lam, half = speed(fit.params["level"])
         low, high = fit.conf_int().loc["level"]
-        row = {"model": name, "beta": fit.params["level"], "se": fit.bse["level"], "p": fit.pvalues["level"], "ci_low": low,
+        row = {"model": name, "beta": fit.params["level"], "se": fit.bse["level"], "p": fit.pvalues["level"], "p_t_clusters": 2 * stats.t.sf(abs(fit.params["level"] / fit.bse["level"]), groups.nunique() - 1), "ci_low": low,
                "ci_high": high, "lambda": lam, "half_life_years": half, "r2": fit.rsquared, "n": int(fit.nobs)}
         if "log_gdp" in X:
             row.update({"gamma": fit.params["log_gdp"], "gamma_se": fit.bse["log_gdp"], "gamma_p": fit.pvalues["log_gdp"]})
@@ -315,6 +314,138 @@ def flagged_check(panel):
     conditional = ols(kept["growth"], pd.concat([kept[["level", "log_gdp"]], years], axis=1), kept["country"])
     return pd.DataFrame([{"dropped_transitions": int(panel["flagged"].sum()), "n": len(kept), "beta_eq1": absolute.params["level"], "p_eq1": absolute.pvalues["level"],
                           "beta_eq2": conditional.params["level"], "p_eq2": conditional.pvalues["level"], "gamma_p": conditional.pvalues["log_gdp"]}])
+KG_TICKS = [50, 75, 100, 150, 200]
+
+def make_figures(data_path, out_dir):
+    global plt, FixedLocator, FixedFormatter, adjust_text
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FixedLocator, FixedFormatter
+    from adjustText import adjust_text
+    plt.rcParams.update({"font.family": "serif", "font.size": 9, "axes.linewidth": 0.8,
+                         "axes.spines.top": False, "axes.spines.right": False, "savefig.dpi": 300})
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wide = load_wide(data_path)
+    print("\nfigure1 (slope, R2):", figure_beta(wide, out_dir))
+    print("figure2 balanced countries:", figure_sigma(wide, out_dir))
+    print("figure3 (rho, p, narrowed):", figure_direction(wide, out_dir))
+
+def load_wide(path):
+    source = Path(path)
+    if not source.is_file():
+        sys.exit(f"Input file not found: {source}")
+    sheet = pd.read_excel(source, sheet_name="packaging_waste", engine="openpyxl")
+    wide = sheet.pivot(index="iso2", columns="year", values="kg_per_capita")
+    return wide
+
+def kg_axis(ax):
+    ax.set_xscale("log")
+    ax.xaxis.set_major_locator(FixedLocator(KG_TICKS))
+    ax.xaxis.set_major_formatter(FixedFormatter([str(t) for t in KG_TICKS]))
+    ax.xaxis.set_minor_locator(FixedLocator([]))
+
+def label_points(ax, x, y, names, bold=(), fixed=None):
+    fixed = fixed or {}
+    free = [(a, b, n) for a, b, n in zip(x, y, names) if n not in fixed]
+    texts = [ax.text(a, b, n, fontsize=7.5, fontweight="bold" if n in bold else "normal") for a, b, n in free]
+    adjust_text(texts, x=[f[0] for f in free], y=[f[1] for f in free], ax=ax, expand=(1.3, 1.7),
+                arrowprops=dict(arrowstyle="-", color="0.55", lw=0.4))
+    for a, b, n in zip(x, y, names):
+        if n in fixed:
+            dx, dy = fixed[n]
+            ax.annotate(n, (a, b), (a * dx, b + dy), fontsize=7.5, ha="center", va="center",
+                        arrowprops=dict(arrowstyle="-", color="0.55", lw=0.4))
+
+def figure_beta(wide, out):
+    rows = []
+    for country in wide.index:
+        series = wide.loc[country].dropna()
+        end = int(series.index.max())
+        rows.append((country, series[FIRST], 100 * (np.log(series[end]) - np.log(series[FIRST])) / (end - FIRST)))
+    data = pd.DataFrame(rows, columns=["iso2", "start", "growth"]).set_index("iso2")
+    slope, const = np.polyfit(np.log(data["start"]), data["growth"], 1)
+    r2 = np.corrcoef(np.log(data["start"]), data["growth"])[0, 1] ** 2
+    grid = np.linspace(data["start"].min() * 0.93, data["start"].max() * 1.05, 100)
+    fig, ax = plt.subplots(figsize=(6.2, 4.4))
+    ax.axhline(0, color="0.75", lw=0.6)
+    ax.plot(grid, const + slope * np.log(grid), color="0.25", ls="--", lw=1.1)
+    ax.scatter(data["start"], data["growth"], s=26, color="black", zorder=3)
+    kg_axis(ax)
+    ax.set_xlabel("Packaging waste per capita in 2014 (kg, log scale)")
+    ax.set_ylabel("Average annual log change in W (% per year)")
+    label_points(ax, data["start"].values, data["growth"].values, data.index.tolist())
+    fig.tight_layout()
+    fig.savefig(out / "figure1_beta_convergence.png")
+    plt.close(fig)
+    return slope / 100, r2
+
+def figure_sigma(wide, out):
+    balanced = wide.dropna()
+    years = balanced.columns.astype(int)
+    cv = balanced.std(ddof=0) / balanced.mean()
+    sd_ln = np.log(balanced).std(ddof=0)
+    mean = balanced.mean()
+    fig, ax = plt.subplots(figsize=(6.2, 3.9))
+    l1 = ax.plot(years, cv, color="black", marker="o", ms=4, lw=1.3, label="CV (left axis)")
+    l2 = ax.plot(years, sd_ln, color="0.35", marker="s", ms=4, lw=1.3, ls="--", label="SD of ln W (left axis)")
+    ax.set_ylim(0.2, 0.42)
+    ax.set_ylabel("Dispersion")
+    ax.set_xlabel("Year")
+    ax.set_xticks(years)
+    ax2 = ax.twinx()
+    ax2.spines["right"].set_visible(True)
+    ax2.spines["right"].set_linewidth(0.8)
+    l3 = ax2.plot(years, mean, color="0.45", marker="^", ms=4, lw=1.3, ls=":", label="Mean W, kg (right axis)")
+    ax2.set_ylim(130, 175)
+    ax2.set_ylabel("Mean packaging waste per capita (kg)")
+    lines = l1 + l2 + l3
+    ax.legend(lines, [l.get_label() for l in lines], loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=3, frameon=False, fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out / "figure2_sigma_and_mean.png")
+    plt.close(fig)
+    return len(balanced)
+
+def figure_direction(wide, out):
+    both = wide[[FIRST, COMPARE_END]].dropna()
+    first, last = both[FIRST], both[COMPARE_END]
+    pct = 100 * (last / first - 1)
+    m0, m1 = first.mean(), last.mean()
+    narrowed = (np.log(last) - np.log(m1)).abs() < (np.log(first) - np.log(m0)).abs()
+    rho, p_value = stats.spearmanr(first, pct)
+    fig, ax = plt.subplots(figsize=(6.2, 4.4))
+    ax.axhline(0, color="0.5", lw=0.8)
+    ax.scatter(first[narrowed], pct[narrowed], s=30, color="black", label="Gap to EU mean narrowed", zorder=3)
+    ax.scatter(first[~narrowed], pct[~narrowed], s=30, facecolor="white", edgecolor="black", lw=1.1, label="Gap to EU mean widened", zorder=3)
+    kg_axis(ax)
+    ax.set_xlabel("Packaging waste per capita in 2014 (kg, log scale)")
+    ax.set_ylabel("Change in W, 2014 to 2022 (%)")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, frameon=False, fontsize=8)
+    label_points(ax, first.values, pct.values, first.index.tolist(), fixed={"CZ": (0.92, 8), "AT": (0.94, 9), "BE": (1.0, -9)})
+    fig.tight_layout()
+    fig.savefig(out / "figure3_direction.png")
+    plt.close(fig)
+    return rho, p_value, int(narrowed.sum())
+
+def sample_tables(wide, panel, endpoint):
+    kept = panel.groupby("country").size()
+    rows = []
+    for country in wide.index:
+        gaps = [t for t in YEARS if pd.isna(wide.at[country, t])]
+        rows.append({"country": country, "missing_years": ", ".join(map(str, gaps)), "changes_lost": len(YEARS) - 1 - int(kept.get(country, 0)),
+                     "cross_section_end_year": int(endpoint.at[country, "end_year"]), "in_balanced_panel": not gaps})
+    sample = pd.DataFrame(rows)
+    flagged = panel.loc[panel["flagged"], ["country", "t"]].rename(columns={"t": "change_year"}).reset_index(drop=True)
+    growth = pd.DataFrame({"country": endpoint.index, "start_kg": np.exp(endpoint["level"].values),
+                           "annualised_growth_pct": 100 * endpoint["growth"].values}).sort_values("annualised_growth_pct", ascending=False)
+    return sample, flagged, growth
+
+def wtp_effect(endpoint):
+    fit = ols(endpoint["growth"], endpoint[["level", "log_gdp", "wtp"]])
+    low, high = fit.conf_int().loc["wtp"]
+    sd = endpoint["wtp"].std()
+    return pd.DataFrame([{"wtp_sd": sd, "ci_low_per_unit": low, "ci_high_per_unit": high, "effect_low_pp": 100 * low * sd,
+                          "effect_high_pp": 100 * high * sd, "mean_annualised_growth_pct": 100 * endpoint["growth"].mean()}])
 
 def emit(name, frame, out_dir):
     print(f"\n{name}")
@@ -325,6 +456,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description="EU packaging waste convergence analysis")
     parser.add_argument("--data", default="ecosem_data.xlsx")
     parser.add_argument("--out", default="results")
+    parser.add_argument("--figures", default="figures")
+    parser.add_argument("--no-figures", action="store_true")
     return parser.parse_args(argv)
 
 def main(argv=None):
@@ -351,6 +484,8 @@ def main(argv=None):
         ("timing", lambda: [("timing_tests", timing(panel))]),
         ("diagnostics", lambda: [("diagnostics", diagnostics(panel, endpoint))]),
         ("flagged_check", lambda: [("flagged_check", flagged_check(panel))]),
+        ("sample", lambda: list(zip(("sample_construction", "flagged_transitions", "country_growth"), sample_tables(wide, panel, endpoint)))),
+        ("wtp_effect", lambda: [("wtp_effect", wtp_effect(endpoint))]),
     ]
     failed = []
     for label, runner in stages:
@@ -360,10 +495,18 @@ def main(argv=None):
         except (DataError, ValueError, KeyError, IndexError, np.linalg.LinAlgError, ZeroDivisionError) as exc:
             failed.append(label)
             print(f"Stage {label} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if not args.no_figures:
+        try:
+            make_figures(args.data, Path(args.figures))
+        except (ImportError, DataError, ValueError, KeyError, IndexError, OSError) as exc:
+            failed.append("figures")
+            print(f"Stage figures failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     if failed:
         print(f"Completed with failures in: {', '.join(failed)}", file=sys.stderr)
         return 2
     print(f"\nResults written to {out_dir.resolve()}")
+    if not args.no_figures:
+        print(f"Figures written to {Path(args.figures).resolve()}")
     return 0
 
 if __name__ == "__main__":
